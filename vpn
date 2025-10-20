@@ -1,0 +1,97 @@
+#!/bin/bash
+MODE=$1
+VPN_SERVICE="openvpn-client@"
+VPN_CONFIG_PATH="/etc/openvpn/client/"
+
+
+check_current_mode() {
+  echo ">>> Checking current mode..."
+
+  if systemctl list-units --type=service --state=running | grep -q "openvpn-client@"; then
+      VPN_ACTIVE="active"
+  else
+      VPN_ACTIVE="inactive"
+  fi
+
+  OUT_POLICY=$(sudo ufw status verbose | awk -F',' '/Default:/{gsub(/[()]/,"",$2); print $2}' | awk '{print $1}')
+  HAS_TUN=$(ip link show tun0 2>/dev/null | grep -q tun0 && echo "yes" || echo "no")
+
+  if [[ "$VPN_ACTIVE" == "active" && "$OUT_POLICY" == "deny" && "$HAS_TUN" == "yes" ]]; then
+    echo ">>> Current mode: VPN (strict kill switch active)"
+  elif [[ "$OUT_POLICY" == "allow" && "$VPN_ACTIVE" != "active" ]]; then
+    echo ">>> Current mode: down"
+  else
+    echo ">>> Current mode: Unknown or mixed state"
+    echo "    - VPN service status: $VPN_ACTIVE"
+    echo "    - tun0 interface present: $HAS_TUN"
+    echo "    - UFW outgoing policy: $OUT_POLICY"
+  fi
+}
+
+case "$MODE" in
+  up)
+    echo ">>> Switching to VPN mode with strict kill switch..."
+    if [[ -z "$2" ]]; then 
+      echo "up requires an argument" && exit 1
+    else
+        echo ">>> Using systemd OpenVPN client unit..."
+	   RUNNING_VPNS=$(systemctl list-units --type=service --state=running | grep "openvpn-client@" | awk '{print $1}')
+
+	   if [[ -n "$RUNNING_VPNS" ]]; then
+	    echo ">>> Stopping running OpenVPN client services..."
+	    for srv in $RUNNING_VPNS; do
+		echo "Stopping $srv..."
+		sudo systemctl stop "$srv"
+	    done
+	   fi
+
+	sudo systemctl start "$VPN_SERVICE$2"
+	until ip link show tun0 &>/dev/null; do
+	    sleep 0.1
+	done
+
+	sudo ufw --force reset
+	sudo ufw default deny outgoing
+	sudo ufw default deny incoming
+	sudo ufw allow out on tun0 from any to any
+	sudo ufw allow in on tun0 from any to any
+	sudo ufw enable
+     fi
+     sudo systemctl status "$VPN_SERVICE$2"
+     sudo vpn status
+      ;;
+
+  down)
+    echo ">>> Switching to normal mode..."
+
+   RUNNING_VPNS=$(systemctl list-units --type=service --state=running | grep "openvpn-client@" | awk '{print $1}')
+
+   if [[ -n "$RUNNING_VPNS" ]]; then
+    echo ">>> Stopping running OpenVPN client services..."
+    for srv in $RUNNING_VPNS; do
+        echo "Stopping $srv..."
+        sudo systemctl stop "$srv"
+    done
+   fi
+    sudo ufw --force reset
+    sudo ufw default allow outgoing
+    sudo ufw default deny incoming
+    sudo ufw allow 22/tcp comment 'SSH (optional)'
+    # sudo ufw allow 53317/udp comment "Service UDP" // for localsend
+    # sudo ufw allow 53317/tcp comment "Service TCP" // for localsend
+    # sudo ufw allow from 172.16.0.0/12 to 172.17.0.1 port 53 proto udp comment "allow-docker-dns" //for docker dns 
+
+    sudo ufw enable
+
+    echo ">>> Normal mode restored (all usual services allowed)"
+    ;;
+
+    status)
+    check_current_mode
+    ;;
+
+  *)
+    echo "Usage: sudo vpn [up|down|status]"
+    exit 1
+    ;;
+esac
